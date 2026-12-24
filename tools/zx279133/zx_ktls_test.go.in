@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//go:build linux && arm64 && go1.24
+
+package tls
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"io"
+	"math/big"
+	"net"
+	"testing"
+	"time"
+)
+
+func zxTestPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	a, err := net.DialTCP("tcp4", nil, l.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	b, err := l.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	deadline := time.Now().Add(10 * time.Second)
+	a.SetDeadline(deadline)
+	b.SetDeadline(deadline)
+	return a, b
+}
+
+// Verify a real handshake, partial reads, splice accounting and close alerts
+// against the ordinary Go TLS server on loopback. Run once with kTLS disabled.
+func TestZXKTLS(t *testing.T) {
+	// The loopback server otherwise prefers ChaCha20 on this CPU.
+	saved := defaultCipherSuitesTLS13NoAES
+	defaultCipherSuitesTLS13NoAES = defaultCipherSuitesTLS13
+	defer func() { defaultCipherSuitesTLS13NoAES = saved }()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"loop.test"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	for _, version := range []uint16{VersionTLS12, VersionTLS13} {
+		a, b := zxTestPair(t)
+		server := Server(a, &Config{Certificates: []Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MaxVersion: version})
+		client := Client(b, &Config{RootCAs: roots, ServerName: "loop.test", MinVersion: version})
+		msg := bytes.Repeat([]byte("authenticated payload\n"), 8193)
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.CopyN(server, server, int64(len(msg)))
+			if err == nil {
+				err = server.CloseWrite()
+			}
+			done <- err
+		}()
+		if err := client.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.ZXEnableKTLS(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		active := version == VersionTLS13 && zxAvailable()
+		if !active {
+			if client.zx != nil {
+				t.Fatal("unexpected kTLS state")
+			}
+			if _, err := client.Write(msg); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(client)
+			if err != nil || !bytes.Equal(got, msg) {
+				t.Fatalf("fallback %d bytes, %v", len(got), err)
+			}
+		} else {
+			if client.zx == nil || !client.zx.tx {
+				t.Fatalf("no kTLS TX for %x", client.cipherSuite)
+			}
+			source, relay := zxTestPair(t)
+			in, out := zxTestPair(t)
+			go func() { source.Write(msg); source.CloseWrite() }()
+			upload := make(chan bool, 1)
+			go func() {
+				var count int64
+				n, ok, err := client.ZXSplice(relay, true, func(i int64) { count += i })
+				upload <- ok && err == nil && count == n && n == int64(len(msg))
+			}()
+			var first [1]byte
+			if _, err := io.ReadFull(client, first[:]); err != nil {
+				t.Fatal(err)
+			}
+			received := make(chan []byte, 1)
+			go func() { b, _ := io.ReadAll(out); received <- b }()
+			var count int64
+			n, ok, err := client.ZXSplice(in, false, func(i int64) { count += i })
+			in.CloseWrite()
+			if !ok || err != nil || count != n || n != int64(len(msg)-1) || !client.zx.rx {
+				t.Fatalf("kTLS download %d bytes, count %d, %v", n, count, err)
+			}
+			if !<-upload || !bytes.Equal(append(first[:], (<-received)...), msg) {
+				t.Fatal("kTLS relay failed")
+			}
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		client.Close()
+		server.Close()
+	}
+}

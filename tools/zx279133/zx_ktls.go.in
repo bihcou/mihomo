@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//go:build linux && arm64 && go1.24
+
+package tls
+
+import (
+	"bytes"
+	"context"
+	"crypto/fips140"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"syscall"
+	"unsafe"
+)
+
+// Linux UAPI, <linux/tls.h>. Key material stays inside this TLS implementation.
+const (
+	zxULP           = 31
+	zxTLSLevel      = 282
+	zxTX            = 1
+	zxRX            = 2
+	zxSetRecordType = 1
+	zxGetRecordType = 2
+	zxRXExpectNoPad = 4
+	zxAES128GCM     = 51
+	zxAES256GCM     = 52
+)
+
+var zxDebug = os.Getenv("ZX279133_KTLS_DEBUG") == "1"
+var zxAvailable = sync.OnceValue(func() bool {
+	if os.Getenv("ZX279133_KTLS") == "off" || os.Getenv("ZX279133_GCM") == "off" || fips140.Enabled() {
+		return false
+	}
+	dt, err := os.ReadFile("/sys/firmware/devicetree/base/compatible")
+	if err != nil || !bytes.Contains(append([]byte{0}, dt...), []byte("\x00zte,zx279133\x00")) {
+		return false
+	}
+	algs, err := os.ReadFile("/proc/crypto")
+	if err != nil {
+		return false
+	}
+	for _, line := range bytes.Split(algs, []byte("\n")) {
+		field, value, ok := bytes.Cut(line, []byte(":"))
+		if ok && string(bytes.TrimSpace(field)) == "driver" && string(bytes.TrimSpace(value)) == "gcm-aes-zx279133" {
+			return true
+		}
+	}
+	return false
+})
+
+type zxTLS struct {
+	tcp             *net.TCPConn
+	raw             syscall.RawConn
+	tx, rx, pending bool
+	data            []byte
+}
+
+// ZXEnableKTLS is called once by a plain TCP relay before concurrent I/O.
+func (c *Conn) ZXEnableKTLS(ctx context.Context) error {
+	if !c.isClient || !zxAvailable() || c.zx != nil {
+		return nil
+	}
+	if err := c.HandshakeContext(ctx); err != nil {
+		return err
+	}
+	tcp, ok := c.conn.(*net.TCPConn)
+	if zxDebug {
+		println("ZX kTLS negotiated", c.vers, c.cipherSuite, "TCP", ok)
+	}
+	if !ok || c.vers != VersionTLS13 || c.quic != nil || c.buffering || len(c.sendBuf) != 0 ||
+		(c.cipherSuite != TLS_AES_128_GCM_SHA256 && c.cipherSuite != TLS_AES_256_GCM_SHA384) {
+		return nil
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	var e error
+	if err = raw.Control(func(fd uintptr) { e = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, zxULP, "tls\x00") }); err != nil || e != nil {
+		return nil
+	}
+	z := &zxTLS{tcp: tcp, raw: raw}
+	c.zx = z
+	z.tx = c.zxSetKey(zxTX, &c.out) == nil
+	z.pending = true
+	c.zxTryRX()
+	if zxDebug {
+		println("ZX kTLS TX", z.tx, "RX", z.rx, "pending", z.pending)
+	}
+	return nil
+}
+
+func (c *Conn) zxSetKey(dir int, half *halfConn) error {
+	suite := cipherSuiteTLS13ByID(c.cipherSuite)
+	if suite == nil || len(half.trafficSecret) != suite.hash.Size() {
+		return errors.New("tls: unexpected kTLS traffic state")
+	}
+	key, iv := suite.trafficKey(half.trafficSecret)
+	defer clear(key)
+	defer clear(iv)
+	if len(iv) != 12 || (len(key) != 16 && len(key) != 32) {
+		return errors.New("tls: unsupported kTLS cipher")
+	}
+	// tls12_crypto_info_aes_gcm_{128,256} also carries the TLS 1.3 static IV.
+	var info [56]byte
+	defer clear(info[:])
+	binary.NativeEndian.PutUint16(info[:2], VersionTLS13)
+	cipher := uint16(zxAES128GCM)
+	if len(key) == 32 {
+		cipher = zxAES256GCM
+	}
+	binary.NativeEndian.PutUint16(info[2:4], cipher)
+	copy(info[4:12], iv[4:])
+	copy(info[12:], key)
+	copy(info[12+len(key):], iv[:4])
+	copy(info[16+len(key):], half.seq[:])
+	var op syscall.Errno
+	if err := c.zx.raw.Control(func(fd uintptr) {
+		_, _, op = syscall.Syscall6(syscall.SYS_SETSOCKOPT, fd, zxTLSLevel, uintptr(dir),
+			uintptr(unsafe.Pointer(&info[0])), uintptr(24+len(key)), 0)
+	}); err != nil {
+		return err
+	}
+	if op != 0 {
+		if zxDebug {
+			println("ZX kTLS setup", dir, op.Error())
+		}
+		return op
+	}
+	return nil
+}
+
+// Never attach RX halfway through a record buffered by the handshake.
+func (c *Conn) zxTryRX() {
+	z := c.zx
+	if z == nil || !z.pending || c.rawInput.Len() != 0 || c.input.Len() != 0 || c.hand.Len() != 0 {
+		return
+	}
+	z.pending = false
+	z.rx = c.zxSetKey(zxRX, &c.in) == nil
+	if z.rx {
+		// TLS_RX_EXPECT_NO_PAD is a hint. Linux retries padded records and
+		// control messages with its normal authenticated receive path.
+		z.raw.Control(func(fd uintptr) { _ = syscall.SetsockoptInt(int(fd), zxTLSLevel, zxRXExpectNoPad, 1) })
+	}
+}
+
+// Preserve record types for alerts, tickets and KeyUpdate on both directions.
+func (c *Conn) zxWriteRecord(typ recordType, p []byte) (int, error) {
+	z := c.zx
+	if typ == recordTypeApplicationData {
+		return z.tcp.Write(p)
+	}
+	oob := make([]byte, syscall.CmsgSpace(1))
+	h := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+	h.Level = zxTLSLevel
+	h.Type = zxSetRecordType
+	h.SetLen(syscall.CmsgLen(1))
+	oob[syscall.CmsgLen(0)] = byte(typ)
+	var n int
+	var op error
+	err := z.raw.Write(func(fd uintptr) bool {
+		for {
+			n, op = syscall.SendmsgN(int(fd), p, oob, nil, syscall.MSG_NOSIGNAL)
+			if op != syscall.EINTR {
+				return op != syscall.EAGAIN
+			}
+		}
+	})
+	if err != nil {
+		return 0, err
+	}
+	if op != nil {
+		return 0, op
+	}
+	if n != len(p) {
+		return n, io.ErrShortWrite
+	}
+	return n, nil
+}
+
+func (c *Conn) zxReadRecord() error {
+	z := c.zx
+	if z.data == nil {
+		z.data = make([]byte, maxPlaintext)
+	}
+	var ctrl [32]byte
+	var n, on, flags int
+	var op error
+	err := z.raw.Read(func(fd uintptr) bool {
+		for {
+			n, on, flags, _, op = syscall.Recvmsg(int(fd), z.data, ctrl[:], 0)
+			if op != syscall.EINTR {
+				return op != syscall.EAGAIN
+			}
+		}
+	})
+	if err != nil {
+		if e, ok := err.(net.Error); ok && e.Timeout() {
+			return err
+		}
+		return c.in.setErrorLocked(err)
+	}
+	if op != nil {
+		return c.in.setErrorLocked(op)
+	}
+	if n == 0 && on == 0 {
+		return c.in.setErrorLocked(io.EOF)
+	}
+	h := (*syscall.Cmsghdr)(unsafe.Pointer(&ctrl[0]))
+	if flags&(syscall.MSG_CTRUNC|syscall.MSG_TRUNC) != 0 || on < syscall.CmsgLen(1) ||
+		h.Level != zxTLSLevel || h.Type != zxGetRecordType || int(h.Len) != syscall.CmsgLen(1) {
+		return c.in.setErrorLocked(errors.New("tls: missing kTLS record type"))
+	}
+	typ := recordType(ctrl[syscall.CmsgLen(0)])
+	return c.zxProcessRecord(typ, z.data[:n], true, false)
+}

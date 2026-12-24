@@ -1,0 +1,32 @@
+package bufio
+
+import (
+	"io"
+	"net"
+
+	N "github.com/metacubex/sing/common/network"
+)
+
+type zxRelay interface {
+	ZXSplice(*net.TCPConn, bool, func(int64)) (int64, bool, error)
+}
+
+func zxCopy(source io.Reader, destination io.Writer, reads, writes []N.CountFunc) (int64, bool, error) {
+	z, up := destination.(zxRelay)
+	tcp, _ := source.(*net.TCPConn)
+	if !up {
+		z, _ = source.(zxRelay)
+		tcp, _ = destination.(*net.TCPConn)
+	}
+	if z == nil || tcp == nil {
+		return 0, false, nil
+	}
+	return z.ZXSplice(tcp, up, func(n int64) {
+		for _, counter := range reads {
+			counter(n)
+		}
+		for _, counter := range writes {
+			counter(n)
+		}
+	})
+}

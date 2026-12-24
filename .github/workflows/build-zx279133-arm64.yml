@@ -1,0 +1,74 @@
+name: Build ZX279133 mihomo (linux-arm64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - Alpha
+      - zx279133/v1.19.35
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64:
+    name: Build mihomo linux-arm64 with ZX279133 overlay
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Resolve Go dependencies
+        run: go mod download
+
+      - name: Generate ZX279133 SEC overlay (GCM + kTLS relay)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+        run: |
+          mkdir -p .zx279133-overlay
+          python3 tools/zx279133/ktls.py --go go --out .zx279133-overlay
+          echo '--- overlay.json ---'
+          cat .zx279133-overlay/overlay.json
+
+      - name: Build linux/arm64 mihomo
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+          GOFLAGS: -trimpath
+        run: |
+          VERSION=$(git describe --tags --always 2>/dev/null || echo zx279133)
+          BUILDTIME=$(date -u -Iseconds)
+          go build -tags with_gvisor \
+            -ldflags "-s -w -buildid= \
+              -X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' \
+              -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}'" \
+            -overlay=.zx279133-overlay/overlay.json \
+            -modfile=.zx279133-overlay/zx.mod \
+            -o bin/mihomo-linux-arm64 .
+
+      - name: Verify ZX279133 symbols in binary
+        run: |
+          strings bin/mihomo-linux-arm64 | grep -iE 'zx279133-sec|zxSession|ZX279133' || {
+            echo '::error::ZX279133 overlay symbols not found in binary'
+            exit 1
+          }
+          file bin/mihomo-linux-arm64
+
+      - name: Upload kernel binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-linux-arm64-zx279133
+          path: bin/mihomo-linux-arm64
+          retention-days: 30
