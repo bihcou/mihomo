@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//go:build linux && arm64 && go1.24
+
+package tls
+
+import (
+	"io"
+	"net"
+	"syscall"
+)
+
+const (
+	zxBatch       = 256 << 10
+	zxWindow      = 1 << 20
+	zxSpliceFlags = 2 // SPLICE_F_NONBLOCK
+)
+
+// Larger receive windows are reserved for bulk downloads. Small and idle
+// connections use a single record. Cap reservations per TLS implementation.
+var zxWindows = make(chan struct{}, 12)
+
+// ZXSpliceReady lets a relay leave its reader and writer untouched if
+// this direction stayed in userspace. Only the reader inspects RX state.
+func (c *Conn) ZXSpliceReady(up bool) bool {
+	z := c.zx
+	if z == nil {
+		return false
+	}
+	if up {
+		return z.tx
+	}
+	return z.rx || z.pending
+}
+
+// ZXSplice only handles an unframed TCP link after the proxy header.
+// Keep the TLS descriptor private and preserve the relay's accounting.
+func (c *Conn) ZXSplice(tcp *net.TCPConn, up bool, count func(int64)) (int64, bool, error) {
+	if tcp == nil || !c.ZXSpliceReady(up) {
+		return 0, false, nil
+	}
+	if !up {
+		if zxDebug {
+			println("ZX kTLS RX batch")
+		}
+		n, err := c.zxForward(tcp, count)
+		return n, true, err
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return 0, false, nil
+	}
+	var pipe [2]int
+	if syscall.Pipe2(pipe[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC) != nil {
+		return 0, false, nil
+	}
+	defer syscall.Close(pipe[0])
+	defer syscall.Close(pipe[1])
+	// Larger pipes let kTLS queue several full records per write. The
+	// kernel default is also usable if the per-user pipe limit is reached.
+	syscall.Syscall(syscall.SYS_FCNTL, uintptr(pipe[0]), syscall.F_SETPIPE_SZ, zxBatch)
+	if zxDebug {
+		println("ZX kTLS TX splice")
+	}
+	var total, n, left int64
+	var op error
+	read := func(fd uintptr) bool {
+		for {
+			n, op = syscall.Splice(int(fd), nil, pipe[1], nil, zxBatch, zxSpliceFlags)
+			if op != syscall.EINTR {
+				return op != syscall.EAGAIN
+			}
+		}
+	}
+	write := func(fd uintptr) bool {
+		for left > 0 {
+			var chunk int64
+			chunk, op = syscall.Splice(pipe[0], nil, int(fd), nil, int(left), zxSpliceFlags)
+			if op == syscall.EINTR {
+				continue
+			}
+			if op != nil {
+				return op != syscall.EAGAIN
+			}
+			if chunk == 0 {
+				op = io.ErrNoProgress
+				return true
+			}
+			left -= chunk
+		}
+		return true
+	}
+	for {
+		if err = raw.Read(read); err != nil {
+			return total, true, err
+		}
+		if op != nil {
+			if total == 0 && (op == syscall.EINVAL || op == syscall.ENOSYS) {
+				return 0, false, nil
+			}
+			return total, true, op
+		}
+		if n == 0 {
+			return total, true, nil
+		}
+		left = n
+		err = c.zxWritePipe(write, &op)
+		if n != left {
+			count(n - left)
+			total += n - left
+		}
+		if err != nil {
+			return total, true, err
+		}
+	}
+}
+
+// Serialize every batch with KeyUpdate and close_notify, never holding
+// the TLS writer lock while waiting for the plaintext input socket.
+func (c *Conn) zxWritePipe(write func(uintptr) bool, op *error) error {
+	for {
+		x := c.activeCall.Load()
+		if x&1 != 0 {
+			return net.ErrClosed
+		}
+		if c.activeCall.CompareAndSwap(x, x+2) {
+			break
+		}
+	}
+	defer c.activeCall.Add(-2)
+	c.out.Lock()
+	defer c.out.Unlock()
+	if c.out.err != nil {
+		return c.out.err
+	}
+	if c.closeNotifySent {
+		return net.ErrClosed
+	}
+	if err := c.zx.raw.Write(write); err != nil {
+		return c.out.setErrorLocked(err)
+	}
+	if *op != nil {
+		return c.out.setErrorLocked(*op)
+	}
+	return nil
+}
+
+// Reading kTLS one record per splice serializes decrypt on Linux 7.3.
+// Receive a batch into one reusable buffer and write that same slice to
+// TCP. This also lets Go handle post-handshake records and TLS alerts.
+func (c *Conn) zxForward(dst *net.TCPConn, count func(int64)) (int64, error) {
+	var total int64
+	large := false
+	defer func() {
+		if large {
+			c.in.Lock()
+			c.zx.data = nil
+			if c.input.Len() == 0 {
+				c.input.Reset(nil)
+			}
+			c.in.Unlock()
+			<-zxWindows
+		}
+	}()
+	for {
+		c.in.Lock()
+		if !large && c.zx.rx && total >= 4*maxPlaintext && c.input.Len() == 0 {
+			select {
+			case zxWindows <- struct{}{}:
+				c.zx.data = make([]byte, zxWindow)
+				large = true
+			default:
+			}
+		}
+		n, err := c.zxForwardLocked(dst)
+		c.in.Unlock()
+		if n > 0 {
+			count(n)
+			total += n
+		}
+		if err == io.EOF {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+}
+
+func (c *Conn) zxForwardLocked(dst *net.TCPConn) (int64, error) {
+	if c.in.err != nil {
+		return 0, c.in.err
+	}
+	for c.input.Len() == 0 {
+		if err := c.readRecord(); err != nil {
+			return 0, err
+		}
+		for c.hand.Len() > 0 {
+			if err := c.handlePostHandshakeMessage(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return c.input.WriteTo(dst)
+}
