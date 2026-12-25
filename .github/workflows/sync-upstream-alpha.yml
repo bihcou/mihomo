@@ -1,0 +1,139 @@
+name: Sync upstream Alpha
+
+# 每 3 天把 MetaCubeX/mihomo 的 Alpha 同步进本 fork 的 Alpha 分支。
+# 只动分支，不改业务代码：fork 自有的提交（ZX279133 补丁等）会被 rebase 到上游之上。
+# 必须放在默认分支 main 上，schedule 才会生效（GitHub 只在默认分支上跑定时工作流）。
+
+on:
+  schedule:
+    # UTC 18:00 = 北京时间 02:00；*/3 为每月 1/4/7…日（cron 固有限制，月底偶尔间隔 1 天）
+    - cron: '0 18 */3 * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '同步方式：rebase（推荐）或 merge'
+        required: true
+        default: rebase
+        type: choice
+        options:
+          - rebase
+          - merge
+      trigger_build:
+        description: '同步完成后是否立即触发 ZX279133 arm64 构建'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-alpha
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Alpha from MetaCubeX/mihomo
+    if: github.repository_owner != 'MetaCubeX'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UPSTREAM: MetaCubeX/mihomo
+      BRANCH: Alpha
+    steps:
+      - name: Checkout fork branch
+        uses: actions/checkout@v6
+        with:
+          ref: Alpha
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch --prune upstream "${BRANCH}"
+          echo "UPSTREAM_SHA=$(git rev-parse "upstream/${BRANCH}")" >> "$GITHUB_ENV"
+
+      - name: Compare with upstream
+        id: cmp
+        run: |
+          set -euo pipefail
+          BEHIND=$(git rev-list --count "HEAD..upstream/${BRANCH}")
+          AHEAD=$(git rev-list --count "upstream/${BRANCH}..HEAD")
+          {
+            echo "behind=$BEHIND"
+            echo "ahead=$AHEAD"
+            echo "old_head=$(git rev-parse HEAD)"
+            if [ "$BEHIND" -eq 0 ]; then echo "synced=false"; else echo "synced=true"; fi
+          } >> "$GITHUB_OUTPUT"
+          echo "上游 ${UPSTREAM_SHA:0:9}；本地自有提交 $AHEAD 个，落后上游 $BEHIND 个提交"
+
+      - name: Nothing to do
+        if: steps.cmp.outputs.synced == 'false'
+        run: echo "::notice title=已是最新::Alpha 与上游 ${UPSTREAM_SHA:0:9} 一致，无需同步"
+
+      - name: Rebase own commits onto upstream
+        if: steps.cmp.outputs.synced == 'true' && (github.event_name == 'schedule' || inputs.mode == 'rebase')
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.cmp.outputs.ahead }}" -eq 0 ]; then
+            echo "分支无自有提交，直接快进到上游"
+            git reset --hard "upstream/${BRANCH}"
+          else
+            if ! git rebase "upstream/${BRANCH}"; then
+              git rebase --abort || true
+              echo "::error title=rebase 冲突::上游改动与自有提交冲突，已回滚且未推送。本地处理：git fetch upstream && git rebase upstream/Alpha"
+              exit 1
+            fi
+          fi
+          git --no-pager log --oneline -3
+
+      - name: Merge upstream
+        if: steps.cmp.outputs.synced == 'true' && github.event_name == 'workflow_dispatch' && inputs.mode == 'merge'
+        run: |
+          set -euo pipefail
+          git merge --no-ff -m "chore(sync): merge ${UPSTREAM}@${UPSTREAM_SHA:0:9} into ${BRANCH}" "upstream/${BRANCH}"
+
+      - name: Push
+        if: steps.cmp.outputs.synced == 'true'
+        run: |
+          set -euo pipefail
+          NEW_HEAD=$(git rev-parse HEAD)
+          if [ "$NEW_HEAD" = "${{ steps.cmp.outputs.old_head }}" ]; then
+            echo "::notice title=无变化::HEAD 未改变，跳过推送"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.mode }}" = "merge" ]; then
+            git push origin "HEAD:${BRANCH}"
+          else
+            git push --force-with-lease="${BRANCH}:${{ steps.cmp.outputs.old_head }}" origin "HEAD:${BRANCH}"
+          fi
+          echo "NEW_HEAD=$NEW_HEAD" >> "$GITHUB_ENV"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Alpha 同步结果"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 上游 HEAD | \`${UPSTREAM_SHA:0:12}\` |"
+            echo "| 同步前落后 | ${{ steps.cmp.outputs.behind }} 个提交 |"
+            echo "| 自有提交 | ${{ steps.cmp.outputs.ahead }} 个 |"
+            echo "| 同步后 HEAD | \`$(git rev-parse HEAD | cut -c1-12)\` |"
+            echo "| 作业状态 | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Trigger ZX279133 build
+        if: steps.cmp.outputs.synced == 'true' && github.event_name == 'workflow_dispatch' && inputs.trigger_build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run build-zx279133-arm64.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}"
